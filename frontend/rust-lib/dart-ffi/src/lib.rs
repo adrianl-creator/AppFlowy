@@ -167,6 +167,18 @@ pub extern "C" fn init_sdk(_port: i64, data: *mut c_char) -> i64 {
   let cloned_runtime = runtime.clone();
   *DART_APPFLOWY_CORE.core.write().unwrap() = runtime
     .block_on(async move { Some(AppFlowyCore::new(config, cloned_runtime, log_stream).await) });
+
+  // Built-in MCP server: only starts when APPFLOWY_MCP_TOKEN is set.
+  if let Some(cfg) = flowy_mcp::McpConfig::from_env() {
+    if let Some(core) = &*DART_APPFLOWY_CORE.core.read().unwrap() {
+      let handles = flowy_mcp::McpHandles {
+        folder: core.folder_manager.clone(),
+        document: core.document_manager.clone(),
+        database: core.database_manager.clone(),
+      };
+      runtime.spawn(flowy_mcp::serve(handles, cfg));
+    }
+  }
   0
 }
 

@@ -31,6 +31,7 @@ members = [
   "flowy-ai-pub",
   "flowy-storage-pub",
   "flowy-sqlite-vec",
+  "flowy-mcp",
 ]
 
 resolver = "2"
@@ -43,6 +44,7 @@ flowy-ast = { path = "build-tool/flowy-ast" }
 flowy-codegen = { path = "build-tool/flowy-codegen" }
 flowy-derive = { path = "build-tool/flowy-derive" }
 flowy-core = { path = "flowy-core" }
+flowy-mcp = { path = "flowy-mcp" }
 dart-ffi = { path = "dart-ffi" }
 flowy-user = { path = "flowy-user" }
 flowy-user-pub = { path = "flowy-user-pub" }
