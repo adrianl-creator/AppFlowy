@@ -1594,6 +1594,7 @@ dependencies = [
  "flowy-derive",
  "flowy-document",
  "flowy-error",
+ "flowy-mcp",
  "flowy-notification",
  "flowy-server",
  "flowy-server-pub",
@@ -2584,6 +2585,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "flowy-mcp"
+version = "0.1.0"
+dependencies = [
+ "flowy-database2",
+ "flowy-document",
+ "flowy-folder",
+ "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
