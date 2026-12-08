@@ -133,7 +133,7 @@ async fn respond(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()
     _ => "Error",
   };
   let out = format!(
-    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
     body.len()
   );
   s.write_all(out.as_bytes()).await?;
@@ -219,6 +219,32 @@ async fn call_tool(h: &McpHandles, name: &str, args: &Value) -> Result<String, S
     "get_database" => {
       if view_id.is_empty() {
         return Err("view_id required".into());
+      }
+      // Open (load) the database first, otherwise it may not exist in memory yet.
+      // Fall back to the workspace's database list when the direct view lookup misses.
+      if h.database.get_database_editor_with_view_id(view_id).await.is_err() {
+        let metas = h.database.get_all_databases_meta().await;
+        let found = metas
+          .iter()
+          .find(|m| m.linked_views.iter().any(|v| v == view_id));
+        match found {
+          Some(m) => {
+            h.database
+              .get_or_init_database_editor(&m.database_id)
+              .await
+              .map_err(|e| e.to_string())?;
+          },
+          None => {
+            let known: Vec<Value> = metas
+              .iter()
+              .map(|m| json!({"database_id": m.database_id, "views": m.linked_views}))
+              .collect();
+            return Err(format!(
+              "database for view {view_id} not found; workspace databases: {}",
+              json!(known)
+            ));
+          },
+        }
       }
       h.database.get_database_json_string(view_id).await.map_err(|e| e.to_string())
     },
