@@ -2592,10 +2592,14 @@ dependencies = [
 name = "flowy-mcp"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "collab-database",
+ "collab-document",
  "flowy-database2",
  "flowy-document",
  "flowy-folder",
+ "lib-dispatch",
+ "lib-infra",
  "serde_json",
  "tokio",
  "tracing",

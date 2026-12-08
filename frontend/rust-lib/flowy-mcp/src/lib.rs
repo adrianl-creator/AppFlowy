@@ -7,9 +7,11 @@
 
 use std::sync::Arc;
 
+mod db;
+
 use collab_database::rows::RowId;
 use collab_document::importer::md_importer::MDImporter;
-use flowy_database2::entities::CreateRowPayloadPB;
+use flowy_database2::entities::{CreateFieldParams, CreateRowPayloadPB, FieldType};
 use flowy_document::entities::DocumentDataPB;
 use flowy_folder::entities::CreateViewParams;
 use flowy_folder::view_operation::ViewData;
@@ -125,12 +127,35 @@ enum Action {
   },
   CreateRow {
     view_id: String,
-    cells: Vec<(String, String)>,
+    /// (field_id, value) - any supported property type.
+    values: Vec<(String, Value)>,
+  },
+  SetValues {
+    view_id: String,
+    row_id: String,
+    values: Vec<(String, Value)>,
   },
   CreatePage {
     parent_view_id: String,
     name: String,
     text: String,
+  },
+  CreateDatabase {
+    parent_view_id: String,
+    name: String,
+    properties: Vec<(String, FieldType)>,
+  },
+  AddProperty {
+    view_id: String,
+    name: String,
+    field_type: FieldType,
+  },
+  DeleteRows {
+    view_id: String,
+    row_ids: Vec<String>,
+  },
+  DeletePage {
+    view_id: String,
   },
 }
 
@@ -303,10 +328,15 @@ fn err(id: &Value, code: i32, msg: &str) -> Value {
   json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
 }
 
-const WRITE_TOOLS: [&str; 5] = [
+const WRITE_TOOLS: [&str; 10] = [
   "propose_update_cell",
+  "propose_set_values",
   "propose_create_row",
   "propose_create_page",
+  "propose_create_database",
+  "propose_add_property",
+  "propose_delete_rows",
+  "propose_delete_page",
   "apply_change",
   "discard_change",
 ];
@@ -327,7 +357,7 @@ async fn dispatch(
       json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {"tools": {}},
-        "serverInfo": {"name": "appflowy-mcp", "version": "0.2.0"}
+        "serverInfo": {"name": "appflowy-mcp", "version": "0.3.0"}
       }),
     ),
     "ping" => ok(&id, json!({})),
@@ -372,8 +402,19 @@ fn tools(can_write: bool) -> Value {
   if can_write {
     v.push(json!({"name":"propose_update_cell","description":"Step 1 of 2: propose changing one text cell. Nothing is changed yet; returns a change_id with the old and new value. Show the user the preview and only call apply_change after they agree.",
      "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"row_id":{"type":"string"},"field_id":{"type":"string"},"text":{"type":"string"}},"required":["view_id","row_id","field_id","text"]}}));
-    v.push(json!({"name":"propose_create_row","description":"Step 1 of 2: propose adding a new row to a database. cells maps text-field ids (from list_databases) to text. Nothing is created yet; returns a change_id and preview. Apply with apply_change after the user agrees.",
-     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"cells":{"type":"object","additionalProperties":{"type":"string"}}},"required":["view_id"]}}));
+    let values_schema = json!({"type":"object","description":"Property name (or id) -> value. text/url: string; number: number; checkbox: true/false; date: \"2026-12-31\" or \"2026-12-31 14:30\" (local time); select: option name; multi_select: list of option names. Missing select options are created.","additionalProperties":{}});
+    v.push(json!({"name":"propose_create_row","description":"Step 1 of 2: propose adding a row to a database, with any property values. Nothing is created yet; returns a change_id and preview. Apply with apply_change after the user agrees.",
+     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"values":values_schema},"required":["view_id"]}}));
+    v.push(json!({"name":"propose_set_values","description":"Step 1 of 2: propose setting one or more property values on an existing row (any supported type). Returns old and new values and a change_id.",
+     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"row_id":{"type":"string"},"values":values_schema},"required":["view_id","row_id","values"]}}));
+    v.push(json!({"name":"propose_create_database","description":format!("Step 1 of 2: propose creating a new table (Grid) database page, like a Notion table. properties: list of {{name, type}} added after AppFlowy's default columns; types: {}. parent_view_id optional (default: first space).", db::TYPE_NAMES),
+     "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"parent_view_id":{"type":"string"},"properties":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"}},"required":["name","type"]}}},"required":["name"]}}));
+    v.push(json!({"name":"propose_add_property","description":format!("Step 1 of 2: propose adding a property (column) to a database. Types: {}.", db::TYPE_NAMES),
+     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string"}},"required":["view_id","name","type"]}}));
+    v.push(json!({"name":"propose_delete_rows","description":"Step 1 of 2: propose deleting rows from a database (permanent).",
+     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"row_ids":{"type":"array","items":{"type":"string"}}},"required":["view_id","row_ids"]}}));
+    v.push(json!({"name":"propose_delete_page","description":"Step 1 of 2: propose moving a page or database page to the Trash (the user can restore it from Trash).",
+     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string","description":"page id from list_pages"}},"required":["view_id"]}}));
     v.push(json!({"name":"propose_create_page","description":"Step 1 of 2: propose creating a new document page. text is Markdown. parent_view_id is optional (default: the first top-level space in the sidebar; take ids from list_pages). Returns a change_id and preview; apply with apply_change after the user agrees.",
      "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"text":{"type":"string"},"parent_view_id":{"type":"string"}},"required":["name"]}}));
     v.push(json!({"name":"apply_change","description":"Step 2 of 2: apply a proposed change by change_id. Changes expire after 10 minutes.",
@@ -424,6 +465,77 @@ async fn resolve_db_view(h: &McpHandles, id: &str) -> Result<String, String> {
   ))
 }
 
+/// Validate a {property: value} object. Returns (field_id, value) pairs and display lines
+/// ("Name: new" or, with a row, "Name: old -> new").
+async fn check_values(
+  editor: &Arc<flowy_database2::services::database::DatabaseEditor>,
+  view_id: &str,
+  src: &Value,
+  row: Option<&RowId>,
+) -> Result<(Vec<(String, Value)>, Vec<String>), String> {
+  let mut values = vec![];
+  let mut shown = vec![];
+  if let Some(obj) = src.as_object() {
+    for (key, val) in obj {
+      let field = db::resolve_field(editor, view_id, key).await?;
+      let display = db::check_value(&field, val)?;
+      match row {
+        Some(r) => {
+          let old = db::current_value(editor, &field, r).await;
+          shown.push(format!("{}: {old} -> {display}", field.name));
+        },
+        None => shown.push(format!("{}: {display}", field.name)),
+      }
+      values.push((field.id.clone(), val.clone()));
+    }
+  }
+  Ok((values, shown))
+}
+
+/// Write values one by one; returns per-property errors (empty when all succeeded).
+async fn write_values(
+  editor: &Arc<flowy_database2::services::database::DatabaseEditor>,
+  view_id: &str,
+  row: &RowId,
+  values: &[(String, Value)],
+) -> Vec<String> {
+  let mut errors = vec![];
+  // Like the UI's InitRow: attach the row's persistence/sync plugins first, otherwise the
+  // edits only live in memory and are gone after a restart.
+  if let Err(e) = editor.init_database_row(row).await {
+    return vec![format!("could not open the row: {e}")];
+  }
+  for (fid, val) in values {
+    match editor.get_field(fid).await {
+      Some(field) => {
+        if let Err(e) = db::write_value(editor, view_id, row, &field, val).await {
+          errors.push(format!("{}: {e}", field.name));
+        }
+      },
+      None => errors.push(format!("{fid}: property no longer exists")),
+    }
+  }
+  errors
+}
+
+async fn resolve_parent(h: &McpHandles, parent: Option<&str>) -> Result<String, String> {
+  match parent.filter(|p| !p.is_empty()) {
+    Some(p) => {
+      Uuid::parse_str(p).map_err(|_| "parent_view_id must be a UUID".to_string())?;
+      h.folder.get_view_pb(p).await.map_err(|e| format!("parent page not found: {e}"))?;
+      Ok(p.to_string())
+    },
+    None => h
+      .folder
+      .get_workspace_public_views()
+      .await
+      .map_err(|e| e.to_string())?
+      .first()
+      .map(|v| v.id.clone())
+      .ok_or_else(|| "no space found; pass parent_view_id".to_string()),
+  }
+}
+
 fn insert_pending(change_id: &str, p: Pending) {
   pending().lock().unwrap().insert(change_id.to_string(), p);
   sync_pending();
@@ -467,7 +579,7 @@ async fn call_tool(
         if let Some(vid) = m.linked_views.first() {
           if let Ok(editor) = h.database.get_database_editor_with_view_id(vid).await {
             for f in editor.get_fields(vid, None).await {
-              fields.push(json!({"id": f.id, "name": f.name, "field_type": f.field_type}));
+              fields.push(db::describe_field(&f));
             }
           }
         }
@@ -505,11 +617,7 @@ async fn call_tool(
       if editor.get_row(&vid, &rid).await.is_none() {
         return Err("row not found in that view".into());
       }
-      let old = editor
-        .get_cell(field_id, &rid)
-        .await
-        .map(|c| stringify_cell(&c, &field))
-        .unwrap_or_default();
+      let old = db::current_value(&editor, &field, &rid).await;
       let change_id = Uuid::new_v4().to_string();
       insert_pending(
         &change_id,
@@ -550,25 +658,15 @@ async fn call_tool(
       }
       let vid = resolve_db_view(h, view_id).await?;
       let editor = h.database.get_database_editor_with_view_id(&vid).await.map_err(|e| e.to_string())?;
-      let mut cells: Vec<(String, String)> = vec![];
-      let mut shown: Vec<String> = vec![];
-      if let Some(obj) = args["cells"].as_object() {
-        for (fid, val) in obj {
-          let field = editor.get_field(fid).await.ok_or(format!("field {fid} not found"))?;
-          if field.field_type != 0 {
-            return Err(format!("field '{}' is not a plain text field; only text fields can be filled", field.name));
-          }
-          let text = val.as_str().ok_or("cell values must be strings")?.to_string();
-          shown.push(format!("{}: {}", field.name, text));
-          cells.push((fid.clone(), text));
-        }
-      }
+      // "values" (any type, by name or id); "cells" kept for older clients.
+      let src = if args["values"].is_object() { &args["values"] } else { &args["cells"] };
+      let (values, shown) = check_values(&editor, &vid, src, None).await?;
       let change_id = Uuid::new_v4().to_string();
       let summary = if shown.is_empty() { "(empty row)".to_string() } else { shown.join("; ") };
       insert_pending(
         &change_id,
         Pending {
-          action: Action::CreateRow { view_id: vid, cells },
+          action: Action::CreateRow { view_id: vid, values },
           title: "add a row".to_string(),
           old_text: "(no row yet)".to_string(),
           new_text: summary.clone(),
@@ -578,6 +676,171 @@ async fn call_tool(
         },
       );
       Ok(proposal_reply(&change_id, json!({"action": "create_row", "new_row": summary}), require_approval))
+    },
+    "propose_set_values" => {
+      let row_id = args["row_id"].as_str().unwrap_or("");
+      if view_id.is_empty() || row_id.is_empty() || !args["values"].is_object() {
+        return Err("view_id, row_id and values are required".into());
+      }
+      let vid = resolve_db_view(h, view_id).await?;
+      let editor = h.database.get_database_editor_with_view_id(&vid).await.map_err(|e| e.to_string())?;
+      let rid = RowId::from(row_id.to_string());
+      if editor.get_row(&vid, &rid).await.is_none() {
+        return Err("row not found in that view".into());
+      }
+      let (values, shown) = check_values(&editor, &vid, &args["values"], Some(&rid)).await?;
+      if values.is_empty() {
+        return Err("values is empty".into());
+      }
+      let olds: Vec<String> = shown.iter().map(|s| s.split(" -> ").next().unwrap_or("").to_string()).collect();
+      let news: Vec<String> = shown
+        .iter()
+        .map(|s| {
+          let (name, rest) = s.split_once(": ").unwrap_or(("", s));
+          format!("{name}: {}", rest.split(" -> ").nth(1).unwrap_or(""))
+        })
+        .collect();
+      let change_id = Uuid::new_v4().to_string();
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::SetValues { view_id: vid, row_id: row_id.to_string(), values },
+          title: "change a row".to_string(),
+          old_text: olds.join("; "),
+          new_text: news.join("; "),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(&change_id, json!({"action": "set_values", "changes": shown}), require_approval))
+    },
+    "propose_create_database" => {
+      let name_arg = args["name"].as_str().unwrap_or("").trim();
+      if name_arg.is_empty() {
+        return Err("name required".into());
+      }
+      let parent = resolve_parent(h, args["parent_view_id"].as_str()).await?;
+      let mut properties = vec![];
+      let mut shown = vec![];
+      if let Some(arr) = args["properties"].as_array() {
+        for p in arr {
+          let pname = p["name"].as_str().unwrap_or("").trim();
+          let ptype = p["type"].as_str().unwrap_or("");
+          if pname.is_empty() {
+            return Err("every property needs a name".into());
+          }
+          let ft = db::parse_type(ptype)
+            .ok_or_else(|| format!("unknown property type '{ptype}'; use one of: {}", db::TYPE_NAMES))?;
+          shown.push(format!("{pname} ({})", db::type_name(ft.into())));
+          properties.push((pname.to_string(), ft));
+        }
+      }
+      let change_id = Uuid::new_v4().to_string();
+      let summary = if shown.is_empty() { "default columns".to_string() } else { format!("default columns + {}", shown.join(", ")) };
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::CreateDatabase { parent_view_id: parent.clone(), name: name_arg.to_string(), properties },
+          title: format!("create the table \"{name_arg}\""),
+          old_text: "(no table yet)".to_string(),
+          new_text: summary.clone(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(
+        &change_id,
+        json!({"action": "create_database", "name": name_arg, "parent_view_id": parent, "columns": summary}),
+        require_approval,
+      ))
+    },
+    "propose_add_property" => {
+      let (pname, ptype) = (args["name"].as_str().unwrap_or("").trim(), args["type"].as_str().unwrap_or(""));
+      if view_id.is_empty() || pname.is_empty() {
+        return Err("view_id, name and type are required".into());
+      }
+      let ft = db::parse_type(ptype)
+        .ok_or_else(|| format!("unknown property type '{ptype}'; use one of: {}", db::TYPE_NAMES))?;
+      let vid = resolve_db_view(h, view_id).await?;
+      let editor = h.database.get_database_editor_with_view_id(&vid).await.map_err(|e| e.to_string())?;
+      if db::resolve_field(&editor, &vid, pname).await.is_ok() {
+        return Err(format!("a property named '{pname}' already exists"));
+      }
+      let change_id = Uuid::new_v4().to_string();
+      let shown = format!("{pname} ({})", db::type_name(ft.into()));
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::AddProperty { view_id: vid, name: pname.to_string(), field_type: ft },
+          title: "add a property".to_string(),
+          old_text: "(no property yet)".to_string(),
+          new_text: shown.clone(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(&change_id, json!({"action": "add_property", "property": shown}), require_approval))
+    },
+    "propose_delete_rows" => {
+      let ids: Vec<String> = args["row_ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+      if view_id.is_empty() || ids.is_empty() {
+        return Err("view_id and row_ids are required".into());
+      }
+      let vid = resolve_db_view(h, view_id).await?;
+      let editor = h.database.get_database_editor_with_view_id(&vid).await.map_err(|e| e.to_string())?;
+      let primary = editor.get_fields(&vid, None).await.into_iter().find(|f| f.is_primary);
+      let mut shown = vec![];
+      for id in &ids {
+        let rid = RowId::from(id.clone());
+        if editor.get_row(&vid, &rid).await.is_none() {
+          return Err(format!("row {id} not found in that view"));
+        }
+        let label = match &primary {
+          Some(f) => db::current_value(&editor, f, &rid).await,
+          None => String::new(),
+        };
+        shown.push(if label.is_empty() { id.clone() } else { label });
+      }
+      let change_id = Uuid::new_v4().to_string();
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::DeleteRows { view_id: vid, row_ids: ids.clone() },
+          title: format!("delete {} row(s) permanently", ids.len()),
+          old_text: shown.join("; "),
+          new_text: "(deleted)".to_string(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(&change_id, json!({"action": "delete_rows", "rows": shown}), require_approval))
+    },
+    "propose_delete_page" => {
+      if view_id.is_empty() {
+        return Err("view_id required".into());
+      }
+      let view = h.folder.get_view_pb(view_id).await.map_err(|e| format!("page not found: {e}"))?;
+      let change_id = Uuid::new_v4().to_string();
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::DeletePage { view_id: view_id.to_string() },
+          title: format!("move the page \"{}\" to Trash", view.name),
+          old_text: view.name.clone(),
+          new_text: "(in Trash, restorable)".to_string(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(&change_id, json!({"action": "delete_page", "page": view.name}), require_approval))
     },
     "propose_create_page" => {
       let name_arg = args["name"].as_str().unwrap_or("").trim();
@@ -661,22 +924,88 @@ async fn call_tool(
           let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
           let field = editor.get_field(&field_id).await.ok_or("field no longer exists")?;
           let cell = insert_text_cell(new_text, &field);
+          let rid = RowId::from(row_id);
+          editor.init_database_row(&rid).await.map_err(|e| e.to_string())?;
           editor
-            .update_cell(&view_id, &RowId::from(row_id), &field_id, cell)
+            .update_cell(&view_id, &rid, &field_id, cell)
             .await
             .map_err(|e| e.to_string())?;
           Ok(json!({"applied": true, "change_id": cid}).to_string())
         },
-        Action::CreateRow { view_id, cells } => {
+        Action::CreateRow { view_id, values } => {
           let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
           let payload = CreateRowPayloadPB {
             view_id: view_id.clone(),
-            data: cells.into_iter().collect(),
             ..Default::default()
           };
           let detail = editor.create_row(payload).await.map_err(|e| e.to_string())?;
-          let row_id = detail.map(|d| d.row.id.to_string());
-          Ok(json!({"applied": true, "change_id": cid, "row_id": row_id}).to_string())
+          let row_id = detail.map(|d| d.row.id.to_string()).ok_or("row was not created")?;
+          let rid = RowId::from(row_id.clone());
+          let errors = write_values(&editor, &view_id, &rid, &values).await;
+          Ok(json!({"applied": true, "change_id": cid, "row_id": row_id, "value_errors": errors}).to_string())
+        },
+        Action::SetValues { view_id, row_id, values } => {
+          let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
+          let errors = write_values(&editor, &view_id, &RowId::from(row_id.clone()), &values).await;
+          Ok(json!({"applied": errors.is_empty(), "change_id": cid, "row_id": row_id, "value_errors": errors}).to_string())
+        },
+        Action::CreateDatabase { parent_view_id, name, properties } => {
+          let parent = Uuid::parse_str(&parent_view_id).map_err(|_| "bad parent id".to_string())?;
+          let view_id = Uuid::new_v4();
+          let params = CreateViewParams {
+            parent_view_id: parent,
+            name,
+            layout: ViewLayoutPB::Grid,
+            view_id,
+            initial_data: ViewData::Empty,
+            meta: Default::default(),
+            set_as_current: false,
+            index: None,
+            section: None,
+            icon: None,
+            extra: None,
+          };
+          h.folder.create_view_with_params(params, true).await.map_err(|e| e.to_string())?;
+          let vid = view_id.to_string();
+          let editor = h.database.get_database_editor_with_view_id(&vid).await.map_err(|e| e.to_string())?;
+          for (pname, ft) in properties {
+            editor
+              .create_field_with_type_option(CreateFieldParams {
+                view_id: vid.clone(),
+                field_name: Some(pname),
+                field_type: ft,
+                type_option_data: None,
+                position: Default::default(),
+              })
+              .await
+              .map_err(|e| e.to_string())?;
+          }
+          let fields: Vec<Value> = editor.get_fields(&vid, None).await.iter().map(db::describe_field).collect();
+          Ok(json!({"applied": true, "change_id": cid, "view_id": vid, "properties": fields}).to_string())
+        },
+        Action::AddProperty { view_id, name, field_type } => {
+          let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
+          let f = editor
+            .create_field_with_type_option(CreateFieldParams {
+              view_id: view_id.clone(),
+              field_name: Some(name),
+              field_type,
+              type_option_data: None,
+              position: Default::default(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+          Ok(json!({"applied": true, "change_id": cid, "field_id": f.id}).to_string())
+        },
+        Action::DeleteRows { view_id, row_ids } => {
+          let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
+          let ids: Vec<RowId> = row_ids.iter().map(|r| RowId::from(r.clone())).collect();
+          editor.delete_rows(&ids).await;
+          Ok(json!({"applied": true, "change_id": cid, "deleted": row_ids}).to_string())
+        },
+        Action::DeletePage { view_id } => {
+          h.folder.move_view_to_trash(&view_id).await.map_err(|e| e.to_string())?;
+          Ok(json!({"applied": true, "change_id": cid, "trashed": view_id}).to_string())
         },
         Action::CreatePage { parent_view_id, name, text } => {
           let parent = Uuid::parse_str(&parent_view_id).map_err(|_| "bad parent id".to_string())?;
