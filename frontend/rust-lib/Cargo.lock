@@ -2592,6 +2592,7 @@ dependencies = [
 name = "flowy-mcp"
 version = "0.1.0"
 dependencies = [
+ "collab-database",
  "flowy-database2",
  "flowy-document",
  "flowy-folder",

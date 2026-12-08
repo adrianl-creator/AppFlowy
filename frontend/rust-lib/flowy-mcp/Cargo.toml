@@ -11,3 +11,4 @@ uuid.workspace = true
 flowy-folder.workspace = true
 flowy-document.workspace = true
 flowy-database2.workspace = true
+collab-database = { workspace = true }
