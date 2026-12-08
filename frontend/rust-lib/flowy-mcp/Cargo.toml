@@ -12,3 +12,5 @@ flowy-folder.workspace = true
 flowy-document.workspace = true
 flowy-database2.workspace = true
 collab-database = { workspace = true }
+collab-document = { workspace = true }
+lib-dispatch = { workspace = true }

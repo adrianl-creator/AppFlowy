@@ -295,7 +295,7 @@ class _SettingsMcpViewState extends State<SettingsMcpView> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('${p['by'] ?? 'token'} wants to change "${p['field']}"',
+                      Text('${p['by'] ?? 'token'} wants to ${p['title'] ?? 'make a change'}',
                           style: const TextStyle(fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
                       Text('Now:  ${p['old']}'),

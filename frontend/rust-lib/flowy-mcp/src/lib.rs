@@ -8,6 +8,12 @@
 use std::sync::Arc;
 
 use collab_database::rows::RowId;
+use collab_document::importer::md_importer::MDImporter;
+use flowy_database2::entities::CreateRowPayloadPB;
+use flowy_document::entities::DocumentDataPB;
+use flowy_folder::entities::CreateViewParams;
+use flowy_folder::view_operation::ViewData;
+use lib_dispatch::prelude::ToBytes;
 use flowy_database2::services::cell::{insert_text_cell, stringify_cell};
 use flowy_database2::DatabaseManager;
 use flowy_document::manager::DocumentManager;
@@ -64,7 +70,8 @@ fn mcp_dir() -> std::path::PathBuf {
 
 fn load_file_config() -> Option<Value> {
   let text = std::fs::read_to_string(mcp_dir().join("config.json")).ok()?;
-  serde_json::from_str(&text).ok()
+  // Tolerate a UTF-8 byte-order mark (PowerShell's Set-Content -Encoding utf8 writes one).
+  serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
 struct Effective {
@@ -109,11 +116,28 @@ fn effective() -> Effective {
 }
 
 /// Pending (proposed, not yet applied) change.
+enum Action {
+  UpdateCell {
+    view_id: String,
+    row_id: String,
+    field_id: String,
+    new_text: String,
+  },
+  CreateRow {
+    view_id: String,
+    cells: Vec<(String, String)>,
+  },
+  CreatePage {
+    parent_view_id: String,
+    name: String,
+    text: String,
+  },
+}
+
 struct Pending {
-  view_id: String,
-  row_id: String,
-  field_id: String,
-  field_name: String,
+  action: Action,
+  /// Shown in Settings -> MCP: "<who> wants to <title>".
+  title: String,
   old_text: String,
   new_text: String,
   who: String,
@@ -136,7 +160,7 @@ fn sync_pending() {
     map
       .iter()
       .map(|(id, p)| {
-        json!({"change_id": id, "field": p.field_name, "row_id": p.row_id, "old": p.old_text,
+        json!({"change_id": id, "title": p.title, "old": p.old_text,
                "new": p.new_text, "by": p.who, "created": p.created_ts, "ttl_secs": CHANGE_TTL_SECS})
       })
       .collect()
@@ -279,7 +303,13 @@ fn err(id: &Value, code: i32, msg: &str) -> Value {
   json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})
 }
 
-const WRITE_TOOLS: [&str; 3] = ["propose_update_cell", "apply_change", "discard_change"];
+const WRITE_TOOLS: [&str; 5] = [
+  "propose_update_cell",
+  "propose_create_row",
+  "propose_create_page",
+  "apply_change",
+  "discard_change",
+];
 const CHANGE_TTL_SECS: u64 = 600;
 
 async fn dispatch(
@@ -342,6 +372,10 @@ fn tools(can_write: bool) -> Value {
   if can_write {
     v.push(json!({"name":"propose_update_cell","description":"Step 1 of 2: propose changing one text cell. Nothing is changed yet; returns a change_id with the old and new value. Show the user the preview and only call apply_change after they agree.",
      "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"row_id":{"type":"string"},"field_id":{"type":"string"},"text":{"type":"string"}},"required":["view_id","row_id","field_id","text"]}}));
+    v.push(json!({"name":"propose_create_row","description":"Step 1 of 2: propose adding a new row to a database. cells maps text-field ids (from list_databases) to text. Nothing is created yet; returns a change_id and preview. Apply with apply_change after the user agrees.",
+     "inputSchema":{"type":"object","properties":{"view_id":{"type":"string"},"cells":{"type":"object","additionalProperties":{"type":"string"}}},"required":["view_id"]}}));
+    v.push(json!({"name":"propose_create_page","description":"Step 1 of 2: propose creating a new document page. text is Markdown. parent_view_id is optional (default: the first top-level space in the sidebar; take ids from list_pages). Returns a change_id and preview; apply with apply_change after the user agrees.",
+     "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"text":{"type":"string"},"parent_view_id":{"type":"string"}},"required":["name"]}}));
     v.push(json!({"name":"apply_change","description":"Step 2 of 2: apply a proposed change by change_id. Changes expire after 10 minutes.",
      "inputSchema":{"type":"object","properties":{"change_id":{"type":"string"}},"required":["change_id"]}}));
     v.push(json!({"name":"discard_change","description":"Drop a proposed change without applying it.",
@@ -388,6 +422,24 @@ async fn resolve_db_view(h: &McpHandles, id: &str) -> Result<String, String> {
     "{id} is not a database view id or database id (folder page ids are not accepted); call list_databases. Known: {}",
     json!(known)
   ))
+}
+
+fn insert_pending(change_id: &str, p: Pending) {
+  pending().lock().unwrap().insert(change_id.to_string(), p);
+  sync_pending();
+}
+
+fn proposal_reply(change_id: &str, preview: Value, require_approval: bool) -> String {
+  let mut v = preview;
+  v["change_id"] = json!(change_id);
+  v["expires_in_secs"] = json!(CHANGE_TTL_SECS);
+  v["requires_user_approval"] = json!(require_approval);
+  v["next"] = json!(if require_approval {
+    "Tell the user a change is waiting in AppFlowy: Settings -> MCP server. Call apply_change; it waits up to 30 s for their click."
+  } else {
+    "Show this preview to the user. Call apply_change only after they agree."
+  });
+  v.to_string()
 }
 
 async fn call_tool(
@@ -459,24 +511,24 @@ async fn call_tool(
         .map(|c| stringify_cell(&c, &field))
         .unwrap_or_default();
       let change_id = Uuid::new_v4().to_string();
-      {
-        let mut map = pending().lock().unwrap();
-        map.insert(
-          change_id.clone(),
-          Pending {
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::UpdateCell {
             view_id: vid,
             row_id: row_id.to_string(),
             field_id: field_id.to_string(),
-            field_name: field.name.clone(),
-            old_text: old.clone(),
             new_text: text.to_string(),
-            who: who.to_string(),
-            created: std::time::Instant::now(),
-            created_ts: now_ts(),
           },
-        );
-      }
-      sync_pending();
+          title: format!("change \"{}\"", field.name),
+          old_text: old.clone(),
+          new_text: text.to_string(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+
       Ok(json!({
         "change_id": change_id,
         "field": field.name,
@@ -491,6 +543,86 @@ async fn call_tool(
         }
       })
       .to_string())
+    },
+    "propose_create_row" => {
+      if view_id.is_empty() {
+        return Err("view_id required".into());
+      }
+      let vid = resolve_db_view(h, view_id).await?;
+      let editor = h.database.get_database_editor_with_view_id(&vid).await.map_err(|e| e.to_string())?;
+      let mut cells: Vec<(String, String)> = vec![];
+      let mut shown: Vec<String> = vec![];
+      if let Some(obj) = args["cells"].as_object() {
+        for (fid, val) in obj {
+          let field = editor.get_field(fid).await.ok_or(format!("field {fid} not found"))?;
+          if field.field_type != 0 {
+            return Err(format!("field '{}' is not a plain text field; only text fields can be filled", field.name));
+          }
+          let text = val.as_str().ok_or("cell values must be strings")?.to_string();
+          shown.push(format!("{}: {}", field.name, text));
+          cells.push((fid.clone(), text));
+        }
+      }
+      let change_id = Uuid::new_v4().to_string();
+      let summary = if shown.is_empty() { "(empty row)".to_string() } else { shown.join("; ") };
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::CreateRow { view_id: vid, cells },
+          title: "add a row".to_string(),
+          old_text: "(no row yet)".to_string(),
+          new_text: summary.clone(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(&change_id, json!({"action": "create_row", "new_row": summary}), require_approval))
+    },
+    "propose_create_page" => {
+      let name_arg = args["name"].as_str().unwrap_or("").trim();
+      if name_arg.is_empty() {
+        return Err("name required".into());
+      }
+      let text = args["text"].as_str().unwrap_or("");
+      let parent = match args["parent_view_id"].as_str().filter(|p| !p.is_empty()) {
+        Some(p) => {
+          Uuid::parse_str(p).map_err(|_| "parent_view_id must be a UUID".to_string())?;
+          h.folder.get_view_pb(p).await.map_err(|e| format!("parent page not found: {e}"))?;
+          p.to_string()
+        },
+        None => h
+          .folder
+          .get_workspace_public_views()
+          .await
+          .map_err(|e| e.to_string())?
+          .first()
+          .map(|v| v.id.clone())
+          .ok_or("no space found to put the page in; pass parent_view_id")?,
+      };
+      let change_id = Uuid::new_v4().to_string();
+      let preview: String = text.chars().take(300).collect();
+      insert_pending(
+        &change_id,
+        Pending {
+          action: Action::CreatePage {
+            parent_view_id: parent.clone(),
+            name: name_arg.to_string(),
+            text: text.to_string(),
+          },
+          title: format!("create the page \"{name_arg}\""),
+          old_text: "(no page yet)".to_string(),
+          new_text: preview.clone(),
+          who: who.to_string(),
+          created: std::time::Instant::now(),
+          created_ts: now_ts(),
+        },
+      );
+      Ok(proposal_reply(
+        &change_id,
+        json!({"action": "create_page", "name": name_arg, "parent_view_id": parent, "text_preview": preview}),
+        require_approval,
+      ))
     },
     "apply_change" => {
       let cid = args["change_id"].as_str().unwrap_or("");
@@ -524,14 +656,57 @@ async fn call_tool(
       if p.created.elapsed().as_secs() >= CHANGE_TTL_SECS {
         return Err("change expired; propose it again".into());
       }
-      let editor = h.database.get_database_editor_with_view_id(&p.view_id).await.map_err(|e| e.to_string())?;
-      let field = editor.get_field(&p.field_id).await.ok_or("field no longer exists")?;
-      let cell = insert_text_cell(p.new_text.clone(), &field);
-      editor
-        .update_cell(&p.view_id, &RowId::from(p.row_id.clone()), &p.field_id, cell)
-        .await
-        .map_err(|e| e.to_string())?;
-      Ok(json!({"applied": true, "change_id": cid}).to_string())
+      match p.action {
+        Action::UpdateCell { view_id, row_id, field_id, new_text } => {
+          let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
+          let field = editor.get_field(&field_id).await.ok_or("field no longer exists")?;
+          let cell = insert_text_cell(new_text, &field);
+          editor
+            .update_cell(&view_id, &RowId::from(row_id), &field_id, cell)
+            .await
+            .map_err(|e| e.to_string())?;
+          Ok(json!({"applied": true, "change_id": cid}).to_string())
+        },
+        Action::CreateRow { view_id, cells } => {
+          let editor = h.database.get_database_editor_with_view_id(&view_id).await.map_err(|e| e.to_string())?;
+          let payload = CreateRowPayloadPB {
+            view_id: view_id.clone(),
+            data: cells.into_iter().collect(),
+            ..Default::default()
+          };
+          let detail = editor.create_row(payload).await.map_err(|e| e.to_string())?;
+          let row_id = detail.map(|d| d.row.id.to_string());
+          Ok(json!({"applied": true, "change_id": cid, "row_id": row_id}).to_string())
+        },
+        Action::CreatePage { parent_view_id, name, text } => {
+          let parent = Uuid::parse_str(&parent_view_id).map_err(|_| "bad parent id".to_string())?;
+          let view_id = Uuid::new_v4();
+          let initial_data = if text.trim().is_empty() {
+            ViewData::Empty
+          } else {
+            let data = MDImporter::new(None)
+              .import(&view_id.to_string(), text)
+              .map_err(|e| format!("could not read the Markdown: {e}"))?;
+            let pb: DocumentDataPB = data.into();
+            ViewData::Data(pb.into_bytes().map_err(|_| "could not encode the page".to_string())?)
+          };
+          let params = CreateViewParams {
+            parent_view_id: parent,
+            name,
+            layout: ViewLayoutPB::Document,
+            view_id,
+            initial_data,
+            meta: Default::default(),
+            set_as_current: false,
+            index: None,
+            section: None,
+            icon: None,
+            extra: None,
+          };
+          h.folder.create_view_with_params(params, true).await.map_err(|e| e.to_string())?;
+          Ok(json!({"applied": true, "change_id": cid, "view_id": view_id.to_string()}).to_string())
+        },
+      }
     },
     "discard_change" => {
       let cid = args["change_id"].as_str().unwrap_or("");
