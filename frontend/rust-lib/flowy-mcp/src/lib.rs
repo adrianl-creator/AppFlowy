@@ -30,34 +30,81 @@ pub struct McpHandles {
 #[derive(Clone)]
 pub struct McpConfig {
   pub port: u16,
-  /// Read-only token.
-  pub token: String,
-  /// Optional second token that may also use the write tools.
-  pub write_token: Option<String>,
 }
 
 impl McpConfig {
-  /// Enabled only when APPFLOWY_MCP_TOKEN is set (>= 16 chars).
-  /// APPFLOWY_MCP_WRITE_TOKEN (>= 16 chars, different) additionally unlocks write tools.
-  /// Port from APPFLOWY_MCP_PORT (default 8765).
+  /// The listener always starts; whether it accepts requests is decided per request from
+  /// `config.json` (written by Settings -> MCP) and, for backward compatibility, the env tokens
+  /// APPFLOWY_MCP_TOKEN (read) / APPFLOWY_MCP_WRITE_TOKEN (read+write).
+  /// Port: APPFLOWY_MCP_PORT, else config.json "port", else 18765.
   pub fn from_env() -> Option<Self> {
-    let token = std::env::var("APPFLOWY_MCP_TOKEN").ok()?;
-    if token.len() < 16 {
-      tracing::warn!("[mcp] APPFLOWY_MCP_TOKEN too short, MCP disabled");
-      return None;
-    }
-    let write_token = std::env::var("APPFLOWY_MCP_WRITE_TOKEN")
-      .ok()
-      .filter(|t| t.len() >= 16 && *t != token);
     let port = std::env::var("APPFLOWY_MCP_PORT")
       .ok()
       .and_then(|p| p.parse().ok())
-      .unwrap_or(8765);
-    Some(Self {
-      port,
-      token,
-      write_token,
-    })
+      .or_else(|| {
+        load_file_config()
+          .and_then(|c| c["port"].as_u64())
+          .map(|p| p as u16)
+      })
+      .unwrap_or(18765);
+    Some(Self { port })
+  }
+}
+
+/// Directory holding config.json, pending.json, decisions/ and audit.jsonl.
+fn mcp_dir() -> std::path::PathBuf {
+  if let Ok(d) = std::env::var("APPFLOWY_MCP_DIR") {
+    return d.into();
+  }
+  let home = std::env::var("USERPROFILE")
+    .or_else(|_| std::env::var("HOME"))
+    .unwrap_or_else(|_| ".".into());
+  std::path::Path::new(&home).join(".appflowy-mcp")
+}
+
+fn load_file_config() -> Option<Value> {
+  let text = std::fs::read_to_string(mcp_dir().join("config.json")).ok()?;
+  serde_json::from_str(&text).ok()
+}
+
+struct Effective {
+  enabled: bool,
+  require_approval: bool,
+  /// (name, token, can_write)
+  tokens: Vec<(String, String, bool)>,
+}
+
+fn effective() -> Effective {
+  let file = load_file_config();
+  let mut tokens = vec![];
+  if let Some(arr) = file.as_ref().and_then(|c| c["tokens"].as_array()) {
+    for t in arr {
+      let (name, tok) = (t["name"].as_str().unwrap_or("token"), t["token"].as_str().unwrap_or(""));
+      if tok.len() >= 16 {
+        tokens.push((name.to_string(), tok.to_string(), t["scope"].as_str() == Some("write")));
+      }
+    }
+  }
+  let env_read = std::env::var("APPFLOWY_MCP_TOKEN").ok().filter(|t| t.len() >= 16);
+  let env_write = std::env::var("APPFLOWY_MCP_WRITE_TOKEN").ok().filter(|t| t.len() >= 16);
+  if let Some(t) = env_read {
+    tokens.push(("env-read".into(), t, false));
+  }
+  if let Some(t) = env_write {
+    tokens.push(("env-write".into(), t, true));
+  }
+  let enabled = match file.as_ref().and_then(|c| c["enabled"].as_bool()) {
+    Some(e) => e,
+    None => !tokens.is_empty(),
+  };
+  let require_approval = file
+    .as_ref()
+    .and_then(|c| c["require_approval"].as_bool())
+    .unwrap_or(false);
+  Effective {
+    enabled,
+    require_approval,
+    tokens,
   }
 }
 
@@ -66,8 +113,37 @@ struct Pending {
   view_id: String,
   row_id: String,
   field_id: String,
+  field_name: String,
+  old_text: String,
   new_text: String,
+  who: String,
   created: std::time::Instant,
+  created_ts: u64,
+}
+
+fn now_ts() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+/// Mirror the pending map to pending.json so Settings -> MCP can show it.
+fn sync_pending() {
+  let list: Vec<Value> = {
+    let mut map = pending().lock().unwrap();
+    map.retain(|_, p| p.created.elapsed().as_secs() < CHANGE_TTL_SECS);
+    map
+      .iter()
+      .map(|(id, p)| {
+        json!({"change_id": id, "field": p.field_name, "row_id": p.row_id, "old": p.old_text,
+               "new": p.new_text, "by": p.who, "created": p.created_ts, "ttl_secs": CHANGE_TTL_SECS})
+      })
+      .collect()
+  };
+  let dir = mcp_dir();
+  let _ = std::fs::create_dir_all(&dir);
+  let _ = std::fs::write(dir.join("pending.json"), json!(list).to_string());
 }
 
 fn pending() -> &'static std::sync::Mutex<std::collections::HashMap<String, Pending>> {
@@ -79,19 +155,13 @@ fn pending() -> &'static std::sync::Mutex<std::collections::HashMap<String, Pend
 /// Append one JSON line to %USERPROFILE%/.appflowy-mcp/audit.jsonl (or APPFLOWY_MCP_LOG).
 fn audit(scope: &str, tool: &str, args: &Value, outcome: &str) {
   use std::io::Write;
-  let path = std::env::var("APPFLOWY_MCP_LOG").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-    let home = std::env::var("USERPROFILE")
-      .or_else(|_| std::env::var("HOME"))
-      .unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&home).join(".appflowy-mcp").join("audit.jsonl")
-  });
+  let path = std::env::var("APPFLOWY_MCP_LOG")
+    .map(std::path::PathBuf::from)
+    .unwrap_or_else(|_| mcp_dir().join("audit.jsonl"));
   if let Some(dir) = path.parent() {
     let _ = std::fs::create_dir_all(dir);
   }
-  let ts = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.as_secs())
-    .unwrap_or(0);
+  let ts = now_ts();
   let line = json!({"ts": ts, "scope": scope, "tool": tool, "args": args, "outcome": outcome});
   if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
     let _ = writeln!(f, "{line}");
@@ -107,18 +177,19 @@ pub async fn serve(handles: McpHandles, cfg: McpConfig) {
     },
   };
   tracing::info!("[mcp] listening on 127.0.0.1:{}", cfg.port);
+  sync_pending();
   loop {
     let Ok((stream, _)) = listener.accept().await else {
       continue;
     };
-    let (h, c) = (handles.clone(), cfg.clone());
+    let h = handles.clone();
     tokio::spawn(async move {
-      let _ = handle_conn(stream, h, c).await;
+      let _ = handle_conn(stream, h).await;
     });
   }
 }
 
-async fn handle_conn(mut s: TcpStream, h: McpHandles, cfg: McpConfig) -> std::io::Result<()> {
+async fn handle_conn(mut s: TcpStream, h: McpHandles) -> std::io::Result<()> {
   let mut buf = Vec::new();
   let mut tmp = [0u8; 4096];
   let head_end = loop {
@@ -147,10 +218,17 @@ async fn handle_conn(mut s: TcpStream, h: McpHandles, cfg: McpConfig) -> std::io
       }
     }
   }
-  let can_write = match cfg.write_token.as_ref() {
-    Some(w) if auth == format!("Bearer {w}") => true,
-    _ if auth == format!("Bearer {}", cfg.token) => false,
-    _ => return respond(&mut s, 401, "").await,
+  let eff = effective();
+  if !eff.enabled {
+    return respond(&mut s, 503, "").await;
+  }
+  let Some((who, can_write)) = eff
+    .tokens
+    .iter()
+    .find(|(_, t, _)| auth == format!("Bearer {t}"))
+    .map(|(n, _, w)| (n.clone(), *w))
+  else {
+    return respond(&mut s, 401, "").await;
   };
   if !request_line.starts_with("POST ") {
     return respond(&mut s, 405, "").await;
@@ -169,7 +247,7 @@ async fn handle_conn(mut s: TcpStream, h: McpHandles, cfg: McpConfig) -> std::io
   let Ok(req) = serde_json::from_slice::<Value>(body) else {
     return respond(&mut s, 400, "").await;
   };
-  match dispatch(&h, &req, can_write).await {
+  match dispatch(&h, &req, can_write, &who, eff.require_approval).await {
     Some(resp) => respond(&mut s, 200, &resp.to_string()).await,
     None => respond(&mut s, 202, "").await,
   }
@@ -183,6 +261,7 @@ async fn respond(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()
     401 => "Unauthorized",
     405 => "Method Not Allowed",
     413 => "Payload Too Large",
+    503 => "Service Unavailable",
     _ => "Error",
   };
   let out = format!(
@@ -203,7 +282,13 @@ fn err(id: &Value, code: i32, msg: &str) -> Value {
 const WRITE_TOOLS: [&str; 3] = ["propose_update_cell", "apply_change", "discard_change"];
 const CHANGE_TTL_SECS: u64 = 600;
 
-async fn dispatch(h: &McpHandles, req: &Value, can_write: bool) -> Option<Value> {
+async fn dispatch(
+  h: &McpHandles,
+  req: &Value,
+  can_write: bool,
+  who: &str,
+  require_approval: bool,
+) -> Option<Value> {
   let id = req.get("id")?.clone(); // notifications have no id -> 202
   let method = req.get("method").and_then(Value::as_str).unwrap_or("");
   Some(match method {
@@ -220,17 +305,17 @@ async fn dispatch(h: &McpHandles, req: &Value, can_write: bool) -> Option<Value>
     "tools/call" => {
       let name = req["params"]["name"].as_str().unwrap_or("");
       let args = &req["params"]["arguments"];
-      let scope = if can_write { "write" } else { "read" };
+      let scope = format!("{who}:{}", if can_write { "write" } else { "read" });
       let result = if WRITE_TOOLS.contains(&name) && !can_write {
         Err("this token is read-only; use the write token for this tool".to_string())
       } else {
-        call_tool(h, name, args).await
+        call_tool(h, name, args, who, require_approval).await
       };
       let outcome = match &result {
         Ok(_) => "ok".to_string(),
         Err(e) => format!("error: {}", e.chars().take(200).collect::<String>()),
       };
-      audit(scope, name, args, &outcome);
+      audit(&scope, name, args, &outcome);
       match result {
         Ok(text) => ok(&id, json!({"content":[{"type":"text","text":text}]})),
         Err(e) => ok(
@@ -305,7 +390,13 @@ async fn resolve_db_view(h: &McpHandles, id: &str) -> Result<String, String> {
   ))
 }
 
-async fn call_tool(h: &McpHandles, name: &str, args: &Value) -> Result<String, String> {
+async fn call_tool(
+  h: &McpHandles,
+  name: &str,
+  args: &Value,
+  who: &str,
+  require_approval: bool,
+) -> Result<String, String> {
   let view_id = args["view_id"].as_str().unwrap_or("");
   match name {
     "list_pages" => {
@@ -368,31 +459,68 @@ async fn call_tool(h: &McpHandles, name: &str, args: &Value) -> Result<String, S
         .map(|c| stringify_cell(&c, &field))
         .unwrap_or_default();
       let change_id = Uuid::new_v4().to_string();
-      let mut map = pending().lock().unwrap();
-      map.retain(|_, p| p.created.elapsed().as_secs() < CHANGE_TTL_SECS);
-      map.insert(
-        change_id.clone(),
-        Pending {
-          view_id: vid,
-          row_id: row_id.to_string(),
-          field_id: field_id.to_string(),
-          new_text: text.to_string(),
-          created: std::time::Instant::now(),
-        },
-      );
+      {
+        let mut map = pending().lock().unwrap();
+        map.insert(
+          change_id.clone(),
+          Pending {
+            view_id: vid,
+            row_id: row_id.to_string(),
+            field_id: field_id.to_string(),
+            field_name: field.name.clone(),
+            old_text: old.clone(),
+            new_text: text.to_string(),
+            who: who.to_string(),
+            created: std::time::Instant::now(),
+            created_ts: now_ts(),
+          },
+        );
+      }
+      sync_pending();
       Ok(json!({
         "change_id": change_id,
         "field": field.name,
         "old_value": old,
         "new_value": text,
         "expires_in_secs": CHANGE_TTL_SECS,
-        "next": "Show this preview to the user. Call apply_change only after they agree."
+        "requires_user_approval": require_approval,
+        "next": if require_approval {
+          "Tell the user a change is waiting in AppFlowy: Settings -> MCP. Call apply_change; it waits up to 30 s for their click."
+        } else {
+          "Show this preview to the user. Call apply_change only after they agree."
+        }
       })
       .to_string())
     },
     "apply_change" => {
       let cid = args["change_id"].as_str().unwrap_or("");
+      if require_approval {
+        if !pending().lock().unwrap().contains_key(cid) {
+          return Err("unknown or expired change_id".into());
+        }
+        let dir = mcp_dir().join("decisions");
+        let (approve, reject) = (dir.join(format!("{cid}.approve")), dir.join(format!("{cid}.reject")));
+        let mut waited = 0u32;
+        loop {
+          if reject.exists() {
+            let _ = std::fs::remove_file(&reject);
+            pending().lock().unwrap().remove(cid);
+            sync_pending();
+            return Err("the user rejected this change in AppFlowy".into());
+          }
+          if approve.exists() {
+            let _ = std::fs::remove_file(&approve);
+            break;
+          }
+          if waited >= 30 {
+            return Err("still waiting for the user to approve this change in AppFlowy (Settings -> MCP). Ask them to approve it, then call apply_change again.".into());
+          }
+          tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+          waited += 1;
+        }
+      }
       let p = pending().lock().unwrap().remove(cid).ok_or("unknown or expired change_id")?;
+      sync_pending();
       if p.created.elapsed().as_secs() >= CHANGE_TTL_SECS {
         return Err("change expired; propose it again".into());
       }
@@ -408,6 +536,7 @@ async fn call_tool(h: &McpHandles, name: &str, args: &Value) -> Result<String, S
     "discard_change" => {
       let cid = args["change_id"].as_str().unwrap_or("");
       let removed = pending().lock().unwrap().remove(cid).is_some();
+      sync_pending();
       Ok(json!({"discarded": removed}).to_string())
     },
     _ => Err(format!("unknown tool {name}")),

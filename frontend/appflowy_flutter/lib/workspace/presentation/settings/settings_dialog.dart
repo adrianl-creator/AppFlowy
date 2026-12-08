@@ -1,3 +1,4 @@
+import 'package:appflowy/workspace/presentation/settings/pages/settings_mcp_view.dart';
 import 'package:appflowy/env/cloud_env.dart';
 import 'package:appflowy/features/workspace/logic/workspace_bloc.dart';
 import 'package:appflowy/generated/locale_keys.g.dart';
@@ -162,6 +163,8 @@ class SettingsDialog extends StatelessWidget {
             workspaceId: workspace.workspaceId,
           );
         }
+      case SettingsPage.mcp:
+        return const SettingsMcpView();
       case SettingsPage.member:
         return WorkspaceMembersPage(
           userProfile: user,
