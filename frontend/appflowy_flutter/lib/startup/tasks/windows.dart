@@ -55,10 +55,15 @@ class InitAppWindowTask extends LaunchTask with WindowListener {
       doWhenWindowReady(() async {
         appWindow.minSize = windowOptions.minimumSize;
         appWindow.maxSize = windowOptions.maximumSize;
-        appWindow.size = windowSize;
 
-        if (position != null) {
+        // never open taller/wider than the screen (minus the taskbar)
+        final fitted = _fitToScreen(windowSize);
+        appWindow.size = fitted;
+
+        if (position != null && fitted == windowSize) {
           appWindow.position = position;
+        } else if (fitted != windowSize) {
+          appWindow.alignment = Alignment.center;
         }
 
         /// on Windows we maximize the window if it was previously closed
@@ -66,6 +71,13 @@ class InitAppWindowTask extends LaunchTask with WindowListener {
         final isMaximized = await windowSizeManager.getWindowMaximized();
         if (isMaximized) {
           appWindow.maximize();
+        } else if (fitted != windowSize) {
+          // bitsdojo's size setter is not reliably applied this early on
+          // Windows; enforce the fitted size once the window is up.
+          Future.delayed(const Duration(milliseconds: 400), () async {
+            await windowManager.setSize(fitted);
+            await windowManager.center();
+          });
         }
       });
     } else {
@@ -139,5 +151,28 @@ class InitAppWindowTask extends LaunchTask with WindowListener {
     await super.dispose();
 
     windowManager.removeListener(this);
+  }
+
+  Size _fitToScreen(Size size) {
+    final displays = PlatformDispatcher.instance.displays;
+    if (displays.isEmpty) {
+      return size;
+    }
+    final display = displays.first;
+    final logical = display.size / display.devicePixelRatio;
+    const taskbar = 56.0;
+    final maxW = logical.width - 16;
+    final maxH = logical.height - taskbar;
+    if (maxW < WindowSizeManager.minWindowWidth ||
+        maxH < WindowSizeManager.minWindowHeight) {
+      return size;
+    }
+    if (size.width <= maxW && size.height <= maxH) {
+      return size;
+    }
+    return Size(
+      size.width.clamp(WindowSizeManager.minWindowWidth, maxW),
+      size.height.clamp(WindowSizeManager.minWindowHeight, maxH),
+    );
   }
 }
