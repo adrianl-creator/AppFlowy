@@ -1,5 +1,4 @@
 import 'package:appflowy/features/workspace/logic/workspace_bloc.dart';
-import 'package:appflowy/generated/flowy_svgs.g.dart';
 import 'package:appflowy/generated/locale_keys.g.dart';
 import 'package:appflowy/workspace/application/menu/sidebar_sections_bloc.dart';
 import 'package:appflowy/workspace/application/sidebar/space/space_bloc.dart';
@@ -40,9 +39,17 @@ class _SidebarNewPageButtonState extends State<SidebarNewPageButton> {
       height: HomeSizes.newPageSectionHeight,
       child: FlowyButton(
         onTap: () async => _createNewPage(),
-        leftIcon: const FlowySvg(
-          FlowySvgs.new_app_m,
-          blendMode: null,
+        // accent-tinted circle so it follows the theme (lime in Tofupi dark)
+        leftIcon: DecoratedBox(
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.primary,
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            Icons.add_rounded,
+            size: 16,
+            color: Theme.of(context).colorScheme.onPrimary,
+          ),
         ),
         leftIconSize: const Size.square(24.0),
         margin: const EdgeInsets.only(left: 4.0),

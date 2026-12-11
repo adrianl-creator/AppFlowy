@@ -297,21 +297,34 @@ class DesktopHomeScreen extends StatelessWidget {
               duration: layout.animDuration.inMilliseconds * 0.001,
             )
             .positioned(
-              left: isSliderbarShowing ? layout.menuWidth : 0,
+              left: isSliderbarShowing
+                  ? layout.menuWidth + HomeLayout.islandGap * 2
+                  : 0,
               top: isSliderbarShowing ? 0 : 52,
               width: layout.notificationPanelWidth,
               bottom: 0,
             ),
-        sidebar
+        // floating glass island: inset from the window, slides + fades
+        AnimatedOpacity(
+          opacity: isSliderbarShowing ? 1 : 0,
+          duration: layout.animDuration,
+          curve: Curves.easeOutCubic,
+          child: sidebar,
+        )
             .animatedPanelX(
-              closeX: -layout.menuWidth,
+              closeX: -(layout.menuWidth + HomeLayout.islandGap * 2),
               isClosed: !isSliderbarShowing,
-              curve: Curves.easeOutQuad,
-              duration: layout.animDuration.inMilliseconds * 0.001,
+              curve: Curves.easeOutBack,
+              duration: layout.animDuration.inMilliseconds * 0.0015,
             )
-            .positioned(left: 0, top: 0, width: layout.menuWidth, bottom: 0),
+            .positioned(
+              left: HomeLayout.islandGap,
+              top: HomeLayout.islandGap,
+              width: layout.menuWidth,
+              bottom: HomeLayout.islandGap,
+            ),
         homeMenuResizer
-            .positioned(left: layout.menuWidth)
+            .positioned(left: layout.menuWidth + HomeLayout.islandGap)
             .animate(layout.animDuration, Curves.easeOutQuad),
       ],
     );

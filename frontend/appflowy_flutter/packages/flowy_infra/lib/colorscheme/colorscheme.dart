@@ -7,6 +7,7 @@ import 'dandelion.dart';
 import 'default_colorscheme.dart';
 import 'lavender.dart';
 import 'lemonade.dart';
+import 'tofupi.dart';
 
 part 'colorscheme.g.dart';
 
@@ -30,6 +31,10 @@ const Map<String, List<FlowyColorScheme>> themeMap = {
   BuiltInTheme.lavender: [
     LavenderColorScheme.light(),
     LavenderColorScheme.dark(),
+  ],
+  BuiltInTheme.tofupi: [
+    TofupiColorScheme.light(),
+    TofupiColorScheme.dark(),
   ],
 };
 

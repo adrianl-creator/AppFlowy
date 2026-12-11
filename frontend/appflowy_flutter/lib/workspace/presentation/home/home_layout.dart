@@ -32,7 +32,8 @@ class HomeLayout {
 
     showNotificationPanel = !homeSetting.isNotificationPanelCollapsed;
 
-    homePageLOffset = (showMenu && !menuIsDrawer) ? menuWidth : 0.0;
+    homePageLOffset =
+        (showMenu && !menuIsDrawer) ? menuWidth + islandGap * 2 : 0.0;
 
     menuSpacing = !showMenu && Platform.isMacOS ? 80.0 : 0.0;
     animDuration = homeSetting.resizeType.duration();
@@ -41,6 +42,9 @@ class HomeLayout {
         (showEditPanel ? editPanelWidth : 0);
     homePageROffset = showEditPanel ? editPanelWidth : 0;
   }
+
+  /// Gap between the floating sidebar island and the window edges.
+  static const double islandGap = 10;
 
   late bool showEditPanel;
   late double menuWidth;

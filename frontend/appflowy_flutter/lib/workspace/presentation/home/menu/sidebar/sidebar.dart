@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show ImageFilter;
 
 import 'package:appflowy/features/workspace/logic/workspace_bloc.dart';
 import 'package:appflowy/generated/flowy_svgs.g.dart';
@@ -333,13 +334,7 @@ class _SidebarState extends State<_Sidebar> {
     return MouseRegion(
       onEnter: (_) => _isHovered.value = true,
       onExit: (_) => _isHovered.value = false,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          border: Border(
-            right: BorderSide(color: Theme.of(context).dividerColor),
-          ),
-        ),
+      child: _FloatingGlassIsland(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -580,6 +575,87 @@ class _SidebarSearchButton extends StatelessWidget {
         iconPadding: 12.0,
         margin: const EdgeInsets.only(left: 8.0),
         text: FlowyText.regular(LocaleKeys.search_label.tr()),
+      ),
+    );
+  }
+}
+
+
+/// Floating-island shell for the sidebar: rounded frosted-glass card with a
+/// hairline border, a soft top highlight and a deep shadow (Tofupi look).
+class _FloatingGlassIsland extends StatelessWidget {
+  const _FloatingGlassIsland({required this.child});
+
+  static const double radius = 18;
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final base = theme.colorScheme.surfaceContainerHighest;
+    final borderRadius = BorderRadius.circular(radius);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: borderRadius,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.55 : 0.10),
+            blurRadius: isDark ? 44 : 36,
+            spreadRadius: -6,
+            offset: const Offset(0, 18),
+          ),
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.05),
+            blurRadius: 6,
+            offset: const Offset(0, 1),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: borderRadius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: borderRadius,
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.alphaBlend(
+                    Colors.white.withValues(alpha: isDark ? 0.045 : 0.0),
+                    base,
+                  ).withValues(alpha: isDark ? 0.86 : 0.80),
+                  base.withValues(alpha: isDark ? 0.94 : 0.92),
+                ],
+              ),
+              border: Border.all(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.10)
+                    : Colors.black.withValues(alpha: 0.07),
+              ),
+            ),
+            child: DecoratedBox(
+              // inner top highlight, like light catching the glass edge
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                borderRadius: borderRadius,
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: const Alignment(0, -0.97),
+                  colors: [
+                    Colors.white.withValues(alpha: isDark ? 0.07 : 0.5),
+                    Colors.white.withValues(alpha: 0),
+                  ],
+                ),
+              ),
+              child: child,
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -7,6 +7,7 @@ class BuiltInTheme {
   static const String dandelion = 'Dandelion';
   static const String lemonade = 'Lemonade';
   static const String lavender = 'Lavender';
+  static const String tofupi = 'Tofupi';
 }
 
 class AppTheme {
