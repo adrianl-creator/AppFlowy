@@ -100,7 +100,13 @@ export class WorkspaceRoom extends DurableObject {
     try {
       if (path === '/collab/get') {
         const oid = url.searchParams.get('oid');
-        if (!this.exists(oid)) return Response.json({ notFound: true });
+        if (!this.exists(oid)) {
+          if (url.searchParams.get('init') !== 'workspace_database') return Response.json({ notFound: true });
+          // { data: { databases: [] } }, what collab-database's WorkspaceDatabase requires
+          const entry = this.load(oid, 2);
+          entry.doc.getMap('data').set('databases', new Y.YArray(), undefined);
+          this.snapshot(oid, entry);
+        }
         const entry = this.load(oid);
         return Response.json({ ...this.encoded(entry), object_id: oid });
       }

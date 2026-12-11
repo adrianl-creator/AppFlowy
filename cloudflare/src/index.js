@@ -244,7 +244,7 @@ async function handleApi(request, env, path, url, user) {
         });
         return ok();
       }
-      if (m === 'GET') return getCollab(env, workspaceId, objectId);
+      if (m === 'GET') return getCollab(env, workspaceId, objectId, url.searchParams.get('collab_type'));
       if (m === 'DELETE') { await roomJson(env, workspaceId, `/collab/delete?oid=${objectId}`); return ok(); }
     }
     if (rest === '/batch/collab' && m === 'POST') {
@@ -264,7 +264,7 @@ async function handleApi(request, env, path, url, user) {
   if ((p = path.match(/^\/api\/workspace\/v1\/([0-9a-f-]{36})\/collab\/([0-9a-f-]{36})$/i)) && m === 'GET') {
     const workspaceId = p[1].toLowerCase();
     if (!(await isMember(env, workspaceId, user.uid))) return fail(1012, 'Not a member of this workspace', 403);
-    return getCollab(env, workspaceId, p[2].toLowerCase());
+    return getCollab(env, workspaceId, p[2].toLowerCase(), url.searchParams.get('collab_type'));
   }
 
   if (path === '/api/realtime/post/stream' && m === 'POST') {
@@ -281,9 +281,14 @@ function memberJson(r) {
   return { name: r.name || r.email, email: r.email, role: ['', 'Owner', 'Member', 'Guest'][r.role] || 'Member', avatar_url: null, joined_at: iso(r.joined_at) };
 }
 
-async function getCollab(env, workspaceId, objectId) {
-  const res = await roomJson(env, workspaceId, `/collab/get?oid=${objectId}`);
-  if (res.notFound) return fail(NOT_FOUND, `collab ${objectId} not found`);
+const WORKSPACE_DATABASE = '2';
+
+async function getCollab(env, workspaceId, objectId, collabType) {
+  // AppFlowy-Cloud creates the workspace database collab with every workspace and the
+  // client cannot start without it: the room creates it on first request.
+  const init = collabType === WORKSPACE_DATABASE ? '&init=workspace_database' : '';
+  const res = await roomJson(env, workspaceId, `/collab/get?oid=${objectId}${init}`);
+  if (res.notFound) return fail(NOT_FOUND, `collab ${objectId} not found (type ${collabType})`);
   if (res.error) return fail(1017, res.error, 500);
   return ok(res);
 }

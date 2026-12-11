@@ -6,4 +6,4 @@ import ywasm from './vendor/ywasm.cjs';
 
 ywasm.__init(wasmModule);
 
-export const { YDoc, applyUpdate, encodeStateAsUpdate, encodeStateVector } = ywasm;
+export const { YDoc, YArray, applyUpdate, encodeStateAsUpdate, encodeStateVector } = ywasm;

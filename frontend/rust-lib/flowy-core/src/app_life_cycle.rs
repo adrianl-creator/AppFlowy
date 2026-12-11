@@ -530,6 +530,12 @@ fn resolve_data_source(
       WorkspaceType::Local => Ok(FolderInitDataSource::LocalDisk {
         create_if_not_exist: true,
       }),
+      // A lightweight server (e.g. the Cloudflare Worker in /cloudflare) does not
+      // generate the workspace template on sign-up. When the folder does not exist
+      // remotely yet, build the default folder locally; realtime sync uploads it.
+      WorkspaceType::Server if err.is_record_not_found() => Ok(FolderInitDataSource::LocalDisk {
+        create_if_not_exist: true,
+      }),
       WorkspaceType::Server => Err(err),
     },
   }
