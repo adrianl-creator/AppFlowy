@@ -152,6 +152,29 @@ async function handleGotrue(request, env, path, url) {
     if (user) await env.DB.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE uid = ?').bind(user.uid).run();
     return new Response(null, { status: 204 });
   }
+  // AppFlowy's password screens (password_http_service.dart)
+  if (path === '/gotrue/user/auth-info') {
+    if (!user) return gotrueError(401, 'unauthorized', 'Invalid token');
+    return Response.json({ has_password: !!user.password_hash });
+  }
+  if (path === '/gotrue/user/change-password' && request.method === 'POST') {
+    if (!user) return gotrueError(401, 'unauthorized', 'Invalid token');
+    const body = await request.json().catch(() => ({}));
+    if (user.password_hash && !(await checkPassword(body.current_password || '', user.password_hash))) {
+      return gotrueError(400, 'invalid_password', 'Current password is incorrect');
+    }
+    if (!body.password || body.password.length < 8) {
+      return gotrueError(422, 'weak_password', 'Password must be at least 8 characters');
+    }
+    await env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE uid = ?')
+      .bind(await hashPassword(body.password), Date.now(), user.uid).run();
+    // sign out other sessions
+    await env.DB.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE uid = ?').bind(user.uid).run();
+    return Response.json({});
+  }
+  if (path === '/gotrue/recover') {
+    return gotrueError(400, 'not_supported', 'Password reset by email is not set up on this server yet');
+  }
   if (path === '/gotrue/user') {
     if (!user) return gotrueError(401, 'unauthorized', 'Invalid token');
     if (request.method === 'PUT') {
@@ -220,6 +243,23 @@ async function handleApi(request, env, path, url, user) {
     if (!(await isMember(env, workspaceId, user.uid))) return fail(1012, 'Not a member of this workspace', 403);
     const ws = await env.DB.prepare('SELECT * FROM workspaces WHERE workspace_id = ?').bind(workspaceId).first();
 
+    if (rest === '/usage-and-limit' && m === 'GET') {
+      // Your own server: no plan limits. Storage = bytes in R2 for this workspace.
+      let storage = 0, cursor;
+      do {
+        const page = await env.FILES.list({ prefix: `${workspaceId}/`, cursor });
+        for (const o of page.objects) storage += o.size;
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      const members = await env.DB.prepare('SELECT count(*) AS n FROM members WHERE workspace_id = ?').bind(workspaceId).first();
+      return ok({
+        member_count: members?.n ?? 1, member_count_limit: 100,
+        storage_bytes: storage, storage_bytes_limit: 1099511627776, storage_bytes_unlimited: true,
+        single_upload_limit: 104857600, single_upload_unlimited: false,
+        ai_responses_count: 0, ai_responses_count_limit: 0, ai_image_responses_count: 0, ai_image_responses_count_limit: 0,
+        local_ai: false, ai_responses_unlimited: false,
+      });
+    }
     if (rest === '/open' && m === 'PUT') {
       await env.DB.prepare('UPDATE users SET latest_workspace_id = ? WHERE uid = ?').bind(workspaceId, user.uid).run();
       return ok(await workspaceInfo(env, ws, user.uid));
