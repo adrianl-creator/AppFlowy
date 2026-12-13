@@ -49,3 +49,13 @@ CREATE TABLE IF NOT EXISTS unhandled (
   last_at INTEGER NOT NULL,
   PRIMARY KEY (method, path)
 );
+
+-- MCP access tokens (URL /mcp/<token>); stored hashed
+CREATE TABLE IF NOT EXISTS mcp_tokens (
+  token_hash TEXT PRIMARY KEY,
+  uid INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  scope TEXT NOT NULL, -- read | write
+  created_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0
+);

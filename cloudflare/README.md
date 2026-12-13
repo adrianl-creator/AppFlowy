@@ -54,6 +54,17 @@ detection (clients recover through init sync).
 `GET /admin/unhandled` lists the endpoints the apps called that are not
 implemented yet.
 
+## MCP
+
+`POST /mcp/<token>` is a remote MCP server (Streamable HTTP, JSON responses).
+Tools: list_pages, read_page, search_pages (read) and create_page, append_to_page,
+replace_page, rename_page (write tokens only). Tokens: `POST /admin/mcp-tokens`
+`{email, name, scope: "read"|"write"}`; stored hashed in D1.
+
+Known issue: pages created through the MCP are stored and synced, but the desktop
+sidebar only lists a new page after the app restarts (edits to existing pages
+and renames show live).
+
 ## License
 
 Derived from AppFlowy-Cloud's protocol and behavior: AGPL-3.0, like the rest

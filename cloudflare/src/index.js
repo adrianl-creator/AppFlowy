@@ -12,6 +12,8 @@ import {
 } from './auth.js';
 import { decodeBatchCreateCollabParams, decodeCreateCollabParams } from './protocol.js';
 import { handleFiles } from './files.js';
+import { handleMcp } from './mcp.js';
+import { sha256Hex } from './auth.js';
 
 export { WorkspaceRoom } from './workspace.js';
 
@@ -358,6 +360,17 @@ async function handleAdmin(request, env, path) {
       if (!user) return Response.json({ error: 'no such user' }, { status: 404 });
       return Response.json(await issueTokens(env, user));
     }
+    if (path === '/admin/mcp-tokens' && request.method === 'POST') {
+      // body: { email, name, scope: 'read' | 'write' } -> the token is shown once
+      const user = await env.DB.prepare('SELECT uid FROM users WHERE email = ?').bind((body.email || '').toLowerCase()).first();
+      if (!user) return Response.json({ error: 'no such user' }, { status: 404 });
+      const scope = body.scope === 'write' ? 'write' : 'read';
+      const bytes = crypto.getRandomValues(new Uint8Array(24));
+      const token = 'omt_' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      await env.DB.prepare('INSERT INTO mcp_tokens (token_hash, uid, name, scope, created_at) VALUES (?, ?, ?, ?, ?)')
+        .bind(await sha256Hex(token), user.uid, body.name || 'mcp', scope, Date.now()).run();
+      return Response.json({ token, scope, url_path: `/mcp/${token}` });
+    }
     if (path === '/admin/users' && request.method === 'GET') {
       const { results } = await env.DB.prepare('SELECT uid, email, name, latest_workspace_id, created_at, last_sign_in_at FROM users').all();
       return Response.json(results);
@@ -368,7 +381,8 @@ async function handleAdmin(request, env, path) {
     }
     if (path.startsWith('/admin/room/')) {
       const [, , , workspaceId, what] = path.split('/');
-      return room(env, workspaceId).fetch(`https://room/${what === 'selftest' ? 'selftest' : 'stats'}`);
+      const target = ['selftest', 'restart'].includes(what) ? what : 'stats';
+      return room(env, workspaceId).fetch(`https://room/${target}`);
     }
   } catch (err) {
     return Response.json({ error: String(err.message || err) }, { status: 400 });
@@ -388,6 +402,8 @@ export default {
         if (res) return res;
       } else if (path.startsWith('/admin/')) {
         return await handleAdmin(request, env, path);
+      } else if (path.startsWith('/mcp/')) {
+        return await handleMcp(request, env, path.slice(5), (ws) => room(env, ws));
       } else if (path === '/ws/v1') {
         return await handleWebsocket(request, env, url);
       } else if (path.startsWith('/api/')) {

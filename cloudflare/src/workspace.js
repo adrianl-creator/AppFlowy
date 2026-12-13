@@ -16,6 +16,10 @@ import {
   stateVectorsEqual, VarWriter,
 } from './protocol.js';
 import { Writer } from './bincode.js';
+import * as D from './document.js';
+
+const FOLDER = 3;
+const DOCUMENT = 0;
 
 const SNAPSHOT_EVERY = 100; // compact the update log after this many updates
 const IDLE_UNLOAD_MS = 10 * 60 * 1000;
@@ -150,6 +154,15 @@ export class WorkspaceRoom extends DurableObject {
         this.onFrame(conn, data);
         return Response.json({ ok: true });
       }
+      if (path === '/doc/op') {
+        return Response.json(await this.docOp(await request.json()));
+      }
+      if (path === '/restart') {
+        // Live rooms keep running the code they started with; this resets one after a deploy.
+        // Connected apps reconnect by themselves.
+        setTimeout(() => this.ctx.abort('restart after deploy'), 50);
+        return Response.json({ restarting: true });
+      }
       if (path === '/selftest') {
         const d = new Y.YDoc({});
         return Response.json({ sv: Array.from(Y.encodeStateVector(d)), state: Array.from(Y.encodeStateAsUpdate(d)) });
@@ -167,6 +180,98 @@ export class WorkspaceRoom extends DurableObject {
     } catch (err) {
       console.error('room error', path, err && err.stack || err);
       return Response.json({ error: String(err && err.message || err) }, { status: 500 });
+    }
+  }
+
+  // ------------------------------------------------------- server-side edits
+  // Runs fn(doc) on a collab, then stores and broadcasts the resulting update like a
+  // client edit, so open apps see the change live.
+  mutate(oid, ctype, fn) {
+    const entry = this.load(oid, ctype);
+    if (entry.ctype === 6 && ctype != null) entry.ctype = ctype;
+    const before = Y.encodeStateVector(entry.doc);
+    const result = fn(entry.doc);
+    const update = Y.encodeStateAsUpdate(entry.doc, before);
+    if (!isEmptyUpdate(update)) {
+      if (!entry.persisted) this.snapshot(oid, entry);
+      else {
+        this.sql.exec('INSERT INTO updates (oid, data) VALUES (?, ?)', oid, update);
+        entry.logCount += 1;
+        if (entry.logCount >= SNAPSHOT_EVERY) this.snapshot(oid, entry);
+      }
+      // Sent as a pseudo device: the client applies server-origin broadcasts to its doc
+      // but its sidebar only refreshed live for client-origin updates in testing.
+      this.broadcastUpdate(oid, entry, update, { kind: 'client', uid: this.editorUid || 0, deviceId: 'omnithea-server' });
+    }
+    return result;
+  }
+
+  async docOp(req) {
+    const ws = req.workspace_id;
+    this.editorUid = req.uid;
+    if (!this.exists(ws)) throw new Error('workspace folder not found: open the workspace in the app once');
+    const folder = () => this.load(ws, FOLDER).doc;
+    const views = () => D.listViews(folder());
+    const view = (id) => {
+      const v = views().find((x) => x.id === id);
+      if (!v) throw new Error(`page ${id} not found`);
+      return v;
+    };
+    switch (req.op) {
+      case 'list_pages':
+        return { pages: views() };
+      case 'read_page': {
+        const v = view(req.page_id);
+        if (v.layout !== 'document') return { page: v, markdown: null, note: `this page is a ${v.layout}, not a document` };
+        if (!this.exists(v.id)) return { page: v, markdown: '' };
+        return { page: v, markdown: D.documentToMarkdown(this.load(v.id, DOCUMENT).doc) };
+      }
+      case 'search_pages': {
+        const q = String(req.query || '').toLowerCase();
+        const hits = [];
+        for (const v of views()) {
+          let snippet = null;
+          if (v.name.toLowerCase().includes(q)) snippet = v.name;
+          else if (v.layout === 'document' && this.exists(v.id)) {
+            const md = D.documentToMarkdown(this.load(v.id, DOCUMENT).doc);
+            const i = md.toLowerCase().indexOf(q);
+            if (i >= 0) snippet = md.slice(Math.max(0, i - 60), i + 120).replace(/\n/g, ' ');
+          }
+          if (snippet !== null) hits.push({ ...v, snippet });
+          if (hits.length >= 25) break;
+        }
+        return { results: hits };
+      }
+      case 'create_page': {
+        const all = views();
+        let parentId = req.parent_id;
+        if (parentId) view(parentId);
+        else parentId = D.folderJson(folder()).meta.current_workspace;
+        const id = crypto.randomUUID();
+        this.mutate(id, DOCUMENT, (doc) => D.writeNewDocument(doc, req.markdown || ''));
+        this.mutate(ws, FOLDER, (doc) => D.addView(doc, { id, parentId, name: req.title || 'Untitled', uid: req.uid, icon: req.icon || '' }));
+        return { page_id: id, parent_id: parentId, sibling_count: all.filter((v) => v.parent_id === parentId).length + 1 };
+      }
+      case 'append_to_page': {
+        const v = view(req.page_id);
+        if (v.layout !== 'document') throw new Error('only document pages can be edited as text');
+        const n = this.mutate(v.id, DOCUMENT, (doc) => (this.exists(v.id) && doc.getMap('data').get('document', undefined)
+          ? D.appendToDocument(doc, req.markdown) : (D.writeNewDocument(doc, req.markdown), 1)));
+        return { page_id: v.id, blocks_added: n };
+      }
+      case 'replace_page': {
+        const v = view(req.page_id);
+        if (v.layout !== 'document') throw new Error('only document pages can be edited as text');
+        this.mutate(v.id, DOCUMENT, (doc) => D.replaceDocument(doc, req.markdown || ''));
+        return { page_id: v.id };
+      }
+      case 'rename_page': {
+        view(req.page_id);
+        this.mutate(ws, FOLDER, (doc) => D.renameView(doc, req.page_id, req.name, req.uid));
+        return { page_id: req.page_id, name: req.name };
+      }
+      default:
+        throw new Error('unknown op ' + req.op);
     }
   }
 
