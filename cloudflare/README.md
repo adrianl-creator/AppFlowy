@@ -9,7 +9,7 @@ AppFlowy apps to sign in and sync pages, with no server to run.
 | Postgres (users, workspaces) | D1 (`schema.sql`) |
 | Realtime collab server + Redis | one Durable Object per workspace (`src/workspace.js`), SQLite storage |
 | yrs (CRDT) | `ywasm` 0.21.3 (same yrs version as the client), `src/vendor/` |
-| S3 / MinIO | not yet (R2 planned) |
+| S3 / MinIO | R2 bucket `omnithea-files` (`src/files.js`): single and multipart uploads, download, metadata, usage |
 
 Protocol notes: `src/protocol.js` (bincode `RealtimeMessage`, y-protocol
 payloads). Pinned to the AppFlowy-Cloud revision this fork's client uses
@@ -43,11 +43,11 @@ not generate AppFlowy's workspace template.
 
 ## Status
 
-Working: password sign-in, token refresh, profile, workspace list/open/settings,
+Working: file uploads to R2, password sign-in, token refresh, profile, workspace list/open/settings,
 collab get/create/batch-create, realtime sync (init sync, updates, awareness,
 broadcast with sequence numbers), persistence with update-log compaction.
 
-Not yet: file uploads (R2), multiple workspaces on one socket, sharing/members,
+Not yet: multiple workspaces on one socket, sharing/members,
 publish, search, AI, magic-link / OAuth sign-in, the server's "missing update"
 detection (clients recover through init sync).
 

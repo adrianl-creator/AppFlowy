@@ -11,6 +11,7 @@ import {
   checkPassword, gotrueUser, hashPassword, issueTokens, useRefreshToken, userFromAccessToken,
 } from './auth.js';
 import { decodeBatchCreateCollabParams, decodeCreateCollabParams } from './protocol.js';
+import { handleFiles } from './files.js';
 
 export { WorkspaceRoom } from './workspace.js';
 
@@ -204,6 +205,13 @@ async function handleApi(request, env, path, url, user) {
   if (path === '/api/workspace' && m === 'GET') {
     const list = await userWorkspaces(env, user.uid);
     return ok(await Promise.all(list.map((w) => workspaceInfo(env, w, user.uid))));
+  }
+
+  if ((p = path.match(/^\/api\/file_storage\/([0-9a-f-]{36})(\/.*)?$/i))) {
+    const workspaceId = p[1].toLowerCase();
+    if (!(await isMember(env, workspaceId, user.uid))) return fail(1012, 'Not a member of this workspace', 403);
+    const res = await handleFiles(request, env, workspaceId, p[2] || '');
+    if (res) return res;
   }
 
   if ((p = path.match(/^\/api\/workspace\/([0-9a-f-]{36})(\/.*)?$/i))) {
