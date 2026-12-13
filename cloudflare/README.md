@@ -33,7 +33,8 @@ curl -X POST https://<worker>/admin/users -H "authorization: Bearer $ADMIN_TOKEN
   -H 'content-type: application/json' -d '{"email":"me@example.com","password":"..."}'
 ```
 
-In the app: Settings → Cloud → AppFlowy Cloud (self-hosted) → `https://<worker>`.
+In the app: Settings → Cloud → AppFlowy Cloud (self-hosted) → `https://cloud.omnithea.app`
+(the production address; the workers.dev address is turned off).
 
 The client needs one change from this fork (`flowy-core/src/app_life_cycle.rs`):
 when a new account's workspace folder does not exist on the server, the app
