@@ -5,7 +5,10 @@
   "compatibility_date": "2026-09-23",
   "observability": { "enabled": true },
   // The sync server for the apps. The bare domain stays free for a website / web app.
-  "routes": [{ "pattern": "cloud.omnithea.app", "custom_domain": true }],
+  "routes": [
+    { "pattern": "cloud.omnithea.app", "custom_domain": true },
+    { "pattern": "omnithea.app", "custom_domain": true }
+  ],
   "rules": [{ "type": "CommonJS", "globs": ["src/vendor/*.cjs"] }],
   "d1_databases": [
     { "binding": "DB", "database_name": "appflowy-cf", "database_id": "f7cc8d13-ff4a-43cd-bf2c-d681029112f2" }

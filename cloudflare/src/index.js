@@ -396,7 +396,8 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     try {
-      if (path === '/') return new Response('AppFlowy Cloud on Cloudflare: OK\n');
+      if (url.hostname === 'omnithea.app') return landingPage(path);
+      if (path === '/') return landingPage('/');
       if (path.startsWith('/gotrue/')) {
         const res = await handleGotrue(request, env, path, url);
         if (res) return res;
@@ -448,4 +449,33 @@ async function recordUnhandled(env, method, path) {
     `INSERT INTO unhandled (method, path, count, last_at) VALUES (?, ?, 1, ?)
      ON CONFLICT(method, path) DO UPDATE SET count = count + 1, last_at = excluded.last_at`,
   ).bind(method, norm, Date.now()).run().catch(() => {});
+}
+
+// omnithea.app (and cloud.omnithea.app/) in a browser: a small page instead of plain text.
+function landingPage(path) {
+  if (path !== '/') return Response.redirect('https://omnithea.app/', 302);
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Omnithea</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0b0c;color:#f3f3f4;
+       font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+  .card{max-width:440px;margin:24px;padding:32px;border-radius:22px;background:rgba(28,28,31,.72);
+        border:1px solid rgba(255,255,255,.1);box-shadow:0 24px 60px rgba(0,0,0,.5);backdrop-filter:blur(20px)}
+  h1{margin:0 0 4px;font-size:30px;letter-spacing:-.02em}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#d7ff3a;margin-right:8px}
+  p{color:#a8a8b0;margin:10px 0}
+  code{background:#1c1c1f;border:1px solid #2a2a2f;border-radius:8px;padding:2px 8px;color:#d7ff3a}
+  ol{color:#a8a8b0;padding-left:20px}
+</style></head><body><main class="card">
+<h1>Omnithea</h1>
+<p><span class="dot"></span>Server online</p>
+<p>Your workspace syncs through the AppFlowy apps (desktop and phone).</p>
+<ol>
+  <li>Open AppFlowy and choose <b>AppFlowy Cloud (self-hosted)</b>.</li>
+  <li>Server address: <code>https://cloud.omnithea.app</code></li>
+  <li>Continue with password and sign in.</li>
+</ol>
+</main></body></html>`;
+  return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=300' } });
 }
