@@ -396,8 +396,13 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     try {
-      if (url.hostname === 'omnithea.app') return landingPage(path);
+      if (url.hostname === 'omnithea.app' && !['/health', '/api/health', '/api/server'].includes(path)) return landingPage(path);
       if (path === '/') return landingPage('/');
+      // Public checks newer apps run before signing in (AppFlowy-Cloud: /health, /api/server)
+      if (path === '/health' || path === '/api/health') return new Response('OK');
+      if (path === '/api/server' || path === '/api/server/info') {
+        return ok({ supported_client_features: [], minimum_supported_client_version: null, appflowy_web_url: 'https://omnithea.app' });
+      }
       if (path.startsWith('/gotrue/')) {
         const res = await handleGotrue(request, env, path, url);
         if (res) return res;
@@ -416,7 +421,10 @@ export default {
         }
         const token = (request.headers.get('authorization') || '').replace(/^bearer\s+/i, '');
         const user = await userFromAccessToken(env, token);
-        if (!user) return fail(NOT_LOGGED_IN, 'not logged in', 401);
+        if (!user) {
+          ctx.waitUntil(recordUnhandled(env, `401 ${request.method}`, path));
+          return fail(NOT_LOGGED_IN, 'not logged in', 401);
+        }
         const res = await handleApi(request, env, path, url, user);
         if (res) return res;
       }
